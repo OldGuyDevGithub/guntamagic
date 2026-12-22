@@ -11,11 +11,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import DOMAIN, CONF_IP_ADDRESS, CONF_KEY
+from .const import DOMAIN, CONF_IP_ADDRESS, CONF_KEY, settings_key
+from .modbus import GuntamagicSettingsCoordinator, GuntamaticModbusClient
 from .sensor import GuntamagicDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.SELECT]
+PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.SELECT, Platform.BUTTON]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -53,6 +54,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coordinator.async_refresh()
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
+    # Eingestellte Programme, Kesselfreigabe und Nachladung per Modbus/TCP
+    # lesen (die Web-Schnittstelle liefert dafür nur Betriebszustände).
+    settings = GuntamagicSettingsCoordinator(
+        hass, GuntamaticModbusClient(ip_address, key)
+    )
+    await settings.async_refresh()
+    if not settings.last_update_success:
+        _LOGGER.warning(
+            "Modbus/TCP an %s nicht erreichbar – eingestellte Programme werden "
+            "nicht zurückgelesen, Kesselfreigabe ist nicht verfügbar",
+            ip_address,
+        )
+    hass.data[DOMAIN][settings_key(entry.entry_id)] = settings
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     return True
@@ -63,4 +78,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
         hass.data[DOMAIN].pop(entry.entry_id, None)
+        hass.data[DOMAIN].pop(settings_key(entry.entry_id), None)
     return unloaded

@@ -60,6 +60,14 @@
           "manual":    "Handbetrieb"
         }
       },
+      "boiler_release_select": {
+        "name": "Kesselfreigabe",
+        "state": {
+          "auto":       "Auto",
+          "off":        "Aus",
+          "continuous": "Dauer"
+        }
+      },
       "program_hc_select": {
         "name": "Programm HK",
         "state": {

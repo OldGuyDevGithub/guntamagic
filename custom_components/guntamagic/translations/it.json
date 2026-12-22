@@ -60,6 +60,14 @@
           "manual":    "Manuale"
         }
       },
+      "boiler_release_select": {
+        "name": "Abilitazione caldaia",
+        "state": {
+          "auto":       "Auto",
+          "off":        "Spento",
+          "continuous": "Continuo"
+        }
+      },
       "program_hc_select": {
         "name": "Programma CC",
         "state": {
