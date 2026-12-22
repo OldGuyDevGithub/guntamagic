@@ -60,6 +60,14 @@
           "manual":    "Manuel"
         }
       },
+      "boiler_release_select": {
+        "name": "Autorisation chaudière",
+        "state": {
+          "auto":       "Auto",
+          "off":        "Arrêt",
+          "continuous": "Permanent"
+        }
+      },
       "program_hc_select": {
         "name": "Programme CC",
         "state": {

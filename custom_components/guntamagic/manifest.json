@@ -6,7 +6,7 @@
   "requirements": [],
   "codeowners": ["@OldGuyDevGithub"],
   "iot_class": "local_polling",
-  "version": "0.0.3",
+  "version": "1.0.0-pre",
   "config_flow": true,
   "logo": "logo.png",
   "icon": "icon.png"
