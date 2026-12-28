@@ -60,6 +60,14 @@
           "manual":    "Manual"
         }
       },
+      "boiler_release_select": {
+        "name": "Boiler release",
+        "state": {
+          "auto":       "Auto",
+          "off":        "Off",
+          "continuous": "Continuous"
+        }
+      },
       "program_hc_select": {
         "name": "HC Program",
         "state": {

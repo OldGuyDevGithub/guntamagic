@@ -6,6 +6,7 @@ Prüft außerdem die Select-Logik (Programm-Auswahl).
 import json
 import os
 import sys
+import types
 import pytest
 
 # Pfade relativ zur Testdatei
@@ -161,13 +162,19 @@ def _load_select_module():
         "homeassistant.helpers",
         "homeassistant.helpers.aiohttp_client",
         "homeassistant.helpers.entity",
+        "homeassistant.helpers.restore_state",
         "homeassistant.helpers.update_coordinator",
     ]:
         if mod_name not in sys.modules:
             sys.modules[mod_name] = types.ModuleType(mod_name)
 
-    sys.modules["homeassistant.components.select"].SelectEntity = object
+    sys.modules["homeassistant.components.select"].SelectEntity = type(
+        "SelectEntity", (), {}
+    )
     sys.modules["homeassistant.helpers.entity"].DeviceInfo = dict
+    sys.modules["homeassistant.helpers.restore_state"].RestoreEntity = type(
+        "RestoreEntity", (), {}
+    )
     sys.modules["homeassistant.helpers.aiohttp_client"].async_get_clientsession = lambda hass: None
     sys.modules["homeassistant.helpers.update_coordinator"].DataUpdateCoordinator = object
     sys.modules["homeassistant.helpers.update_coordinator"].UpdateFailed = Exception
@@ -197,6 +204,14 @@ def _load_select_module():
     # Leeres guntamagic-Package-Stub (verhindert __init__.py-Ausführung)
     if "guntamagic" not in sys.modules:
         sys.modules["guntamagic"] = types.ModuleType("guntamagic")
+
+    # modbus.py und control.py direkt laden (von select.py importiert)
+    for sub in ("modbus", "control"):
+        sub_path = os.path.join(INTEGRATION_DIR, f"{sub}.py")
+        sub_spec = importlib.util.spec_from_file_location(f"guntamagic.{sub}", sub_path)
+        sub_mod = importlib.util.module_from_spec(sub_spec)
+        sys.modules[f"guntamagic.{sub}"] = sub_mod
+        sub_spec.loader.exec_module(sub_mod)
 
     # select.py direkt laden
     select_path = os.path.join(INTEGRATION_DIR, "select.py")
@@ -393,3 +408,277 @@ class TestSelectTranslations:
                 assert label.strip(), (
                     f"{lang_file}: leeres Label für {sel_key}.state.{state_key}"
                 )
+
+class TestHeatingCircuitSelectState:
+    """HK-Programm darf nicht vom Betriebszustand überschrieben werden."""
+
+    def _make(self, read_back, raw):
+        sel = _get_select()
+        coordinator = types.SimpleNamespace(data={"72": raw}, last_update_success=True)
+        return sel.GuntamagicProgramSelect(
+            coordinator=coordinator,
+            entry=types.SimpleNamespace(data={}),
+            entity_name="Test",
+            translation_key="program_hc_select",
+            display_name="Programm HK 2",
+            options=dict(sel.HC_PROGRAM_OPTIONS),
+            syn="HK201",
+            register_id="72",
+            read_back=read_back,
+        )
+
+    @pytest.mark.parametrize("raw", ["HEIZEN", "BOILER", "ABTAUEN", "NACHLAUF", "AUS"])
+    def test_hc_select_keeps_selected_option(self, raw):
+        ent = self._make(read_back=False, raw=raw)
+        ent._selected_option = "normal"
+        assert ent.current_option == "normal"
+        assert ent.extra_state_attributes == {"device_value": raw}
+
+    def test_hc_select_without_selection_is_unknown(self):
+        ent = self._make(read_back=False, raw="HEIZEN")
+        assert ent.current_option is None
+
+    def test_program_select_reads_device(self):
+        ent = self._make(read_back=True, raw="NORMAL")
+        assert ent.current_option == "normal"
+
+
+# ---------------------------------------------------------------------------
+# Modbus/TCP: Einstellungen lesen und schreiben (gegen einen Test-Server)
+# ---------------------------------------------------------------------------
+
+import asyncio
+import struct
+
+TEST_KEY = "2221C5AE387A344F963EFA533881ACCE63AA"
+
+
+class _FakeGuntamatic:
+    """Minimaler Modbus/TCP-Server mit dem Verhalten der Steuerung."""
+
+    def __init__(self, registers, require_key=TEST_KEY):
+        self.registers = dict(registers)
+        self.require_key = require_key
+        self.writes = []
+
+    async def handle(self, reader, writer):
+        logged_in = False
+        try:
+            while True:
+                header = await reader.readexactly(7)
+                tid, _proto, length, unit = struct.unpack(">HHHB", header)
+                pdu = await reader.readexactly(length - 1)
+                fc = pdu[0]
+                if fc == 16:
+                    addr, count, nbytes = struct.unpack(">HHB", pdu[1:6])
+                    data = pdu[6:6 + nbytes]
+                    logged_in = (
+                        addr == 0x0100
+                        and data.rstrip(b"\x00").decode() == self.require_key
+                        and data.endswith(b"\x00\x00")
+                    )
+                    resp = struct.pack(">BHH", 16, addr, count)
+                elif not logged_in:
+                    resp = bytes([fc | 0x80, 2])
+                elif fc == 3:
+                    addr, count = struct.unpack(">HH", pdu[1:5])
+                    regs = [self.registers.get(addr + i) for i in range(count)]
+                    if any(r is None for r in regs):
+                        resp = bytes([0x83, 2])
+                    else:
+                        resp = bytes([3, count * 2]) + struct.pack(f">{count}H", *regs)
+                elif fc == 6:
+                    addr, value = struct.unpack(">HH", pdu[1:5])
+                    if addr not in self.registers:
+                        resp = bytes([0x86, 2])
+                    else:
+                        self.registers[addr] = value
+                        self.writes.append((addr, value))
+                        resp = pdu[:5]
+                else:
+                    resp = bytes([fc | 0x80, 1])
+                writer.write(struct.pack(">HHHB", tid, 0, len(resp) + 1, unit) + resp)
+                await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+
+
+def _device_registers():
+    regs = {0x0200: 1, 0x0201: 0, 0x0202: 0}
+    regs.update({0x0210 + i: 1 for i in range(9)})
+    regs.update({0x0230 + i: 0 for i in range(3)})
+    regs.update({0x0240 + i: 0 for i in range(3)})
+    return regs
+
+
+async def _with_server(fake, func):
+    server = await asyncio.start_server(fake.handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        return await func(port)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def _modbus():
+    _get_select()
+    return sys.modules["guntamagic.modbus"]
+
+
+class TestModbusClient:
+
+    def test_key_payload_is_terminated(self):
+        payload = _modbus().build_key_payload(TEST_KEY)
+        assert payload == TEST_KEY.encode() + b"\x00\x00"
+        assert len(_modbus().build_key_payload("ABC")) % 2 == 0
+
+    def test_read_settings(self):
+        m = _modbus()
+        fake = _FakeGuntamatic(_device_registers())
+        fake.registers[0x0212] = 3
+
+        async def run(port):
+            return await m.GuntamaticModbusClient("127.0.0.1", TEST_KEY, port).read_settings()
+
+        data = asyncio.run(_with_server(fake, run))
+        assert data == {
+            "program": 1,
+            "boiler_release": 0,
+            "hc_program": [1, 1, 3, 1, 1, 1, 1, 1, 1],
+            "dhw_reload": [0, 0, 0],
+            "add_dhw_reload": [0, 0, 0],
+        }
+
+    def test_missing_optional_registers_become_none(self):
+        m = _modbus()
+        regs = {0x0200: 1}
+        fake = _FakeGuntamatic(regs)
+
+        async def run(port):
+            return await m.GuntamaticModbusClient("127.0.0.1", TEST_KEY, port).read_settings()
+
+        data = asyncio.run(_with_server(fake, run))
+        assert data["program"] == 1
+        assert data["boiler_release"] is None
+        assert data["hc_program"] is None
+
+    def test_wrong_key_raises(self):
+        m = _modbus()
+        fake = _FakeGuntamatic(_device_registers())
+
+        async def run(port):
+            return await m.GuntamaticModbusClient("127.0.0.1", "FALSCH", port).read_settings()
+
+        with pytest.raises(m.GuntamaticModbusError):
+            asyncio.run(_with_server(fake, run))
+
+    def test_write_register(self):
+        m = _modbus()
+        fake = _FakeGuntamatic(_device_registers())
+
+        async def run(port):
+            await m.GuntamaticModbusClient("127.0.0.1", TEST_KEY, port).write_register(0x0202, 2)
+
+        asyncio.run(_with_server(fake, run))
+        assert fake.writes == [(0x0202, 2)]
+
+    def test_connection_refused_raises(self):
+        m = _modbus()
+
+        async def run():
+            # Port 1 ist auf localhost nicht offen
+            await m.GuntamaticModbusClient("127.0.0.1", TEST_KEY, 1).read_settings()
+
+        with pytest.raises(m.GuntamaticModbusError):
+            asyncio.run(run())
+
+
+class _FakeSettings:
+    """Einstellungs-Koordinator mit festen Werten."""
+
+    def __init__(self, data, ok=True):
+        self.data = data
+        self.last_update_success = ok
+
+    def value(self, field, index=None):
+        return _modbus().GuntamagicSettingsCoordinator.value(self, field, index)
+
+
+class TestSelectWithModbus:
+
+    def _hc(self, raw, settings):
+        sel = _get_select()
+        coordinator = types.SimpleNamespace(data={"72": raw}, last_update_success=True)
+        return sel.GuntamagicProgramSelect(
+            coordinator=coordinator,
+            entry=types.SimpleNamespace(data={}),
+            entity_name="Test",
+            translation_key="program_hc_select",
+            display_name="Programm HK 2",
+            options=dict(sel.HC_PROGRAM_OPTIONS),
+            syn="HK201",
+            register_id="72",
+            read_back=False,
+            settings=settings,
+            settings_field="hc_program",
+            settings_index=2,
+            modbus_register=0x0212,
+        )
+
+    @pytest.mark.parametrize("value,expected", [(0, "off"), (1, "normal"), (2, "heating"), (3, "setback")])
+    def test_hc_reads_configured_program(self, value, expected):
+        hc = [1] * 9
+        hc[2] = value
+        ent = self._hc("BOILER", _FakeSettings({"hc_program": hc}))
+        assert ent.current_option == expected
+        assert ent.assumed_state is False
+
+    def test_hc_falls_back_when_modbus_fails(self):
+        ent = self._hc("HEIZEN", _FakeSettings(None, ok=False))
+        ent._selected_option = "setback"
+        assert ent.current_option == "setback"
+        assert ent.assumed_state is True
+
+    def test_program_prefers_modbus_over_web_value(self):
+        sel = _get_select()
+        coordinator = types.SimpleNamespace(data={"69": "Normal"}, last_update_success=True)
+        ent = sel.GuntamagicProgramSelect(
+            coordinator=coordinator,
+            entry=types.SimpleNamespace(data={}),
+            entity_name="Test",
+            translation_key="program_select",
+            display_name=None,
+            options=dict(sel.PROGRAM_OPTIONS),
+            syn="PR001",
+            register_id="69",
+            read_back=True,
+            settings=_FakeSettings({"program": 4}),
+            settings_field="program",
+            modbus_register=0x0200,
+        )
+        assert ent.current_option == "setback"
+
+    @pytest.mark.parametrize("value,expected", [(0, "auto"), (1, "off"), (2, "continuous")])
+    def test_boiler_release(self, value, expected):
+        sel = _get_select()
+        ent = sel.GuntamagicBoilerReleaseSelect(
+            coordinator=types.SimpleNamespace(data={}, last_update_success=True),
+            entry=types.SimpleNamespace(data={}),
+            entity_name="Test",
+            settings=_FakeSettings({"boiler_release": value}),
+        )
+        assert ent.current_option == expected
+        assert ent.available is True
+
+    def test_boiler_release_unavailable_without_modbus(self):
+        sel = _get_select()
+        ent = sel.GuntamagicBoilerReleaseSelect(
+            coordinator=types.SimpleNamespace(data={}, last_update_success=True),
+            entry=types.SimpleNamespace(data={}),
+            entity_name="Test",
+            settings=_FakeSettings(None, ok=False),
+        )
+        assert ent.available is False
