@@ -1,4 +1,4 @@
-<img src="https://raw.githubusercontent.com/OldGuyDevGithub/guntamagic/main/custom_components/guntamagic/brand/icon.png" width="128" alt="guntamagic logo: a flame with a star" />
+<img src="https://raw.githubusercontent.com/OldGuyDevGithub/guntamagic/main/custom_components/guntamagic/brand/icon.png" width="128" alt="guntamagic logo: a boiler with a flame and sparkles" />
 
 <h1>Guntamagic Custom Component for Home Assistant</h1>
 
