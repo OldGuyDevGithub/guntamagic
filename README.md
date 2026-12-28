@@ -1,5 +1,6 @@
-<p><span style="font-size:22px;"><strong>Guntamagic Custom Component for Home Assistant</strong></span></p>
-<img src="https://github.com/OldGuyDevGithub/guntamagic/blob/main/custom_components/guntamagic/logo.png" alt="kessel" />
+<img src="https://raw.githubusercontent.com/OldGuyDevGithub/guntamagic/main/custom_components/guntamagic/brand/icon.png" width="128" alt="guntamagic logo: a flame with a star" />
+
+<h1>Guntamagic Custom Component for Home Assistant</h1>
 
 <p>A custom Home Assistant integration that connects to your Guntamatic heating system via the Modbus/WEB interface and exposes sensors and controls directly in Home Assistant.</p>
 
